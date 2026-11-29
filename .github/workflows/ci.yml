@@ -131,21 +131,19 @@ jobs:
             os_name: linux
             arch: amd64
             python-version: "3.12"
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             os_name: linux
             arch: arm64
             python-version: "3.12"
-            cross_compile: true
           # Windows architectures
           - os: windows-latest
             os_name: windows
             arch: amd64
             python-version: "3.12"
-          - os: windows-latest
+          - os: windows-11-arm
             os_name: windows
             arch: arm64
             python-version: "3.12"
-            cross_compile: true
           # macOS architectures
           - os: macos-15-intel # Intel-based runner
             os_name: darwin
@@ -164,6 +162,7 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          architecture: ${{ matrix.arch == 'arm64' && 'arm64' || 'x64' }}
 
       - name: Extract version from tag
         id: version
@@ -184,47 +183,46 @@ jobs:
           python -m PyInstaller --onefile --name tzst --console --icon docs/_static/favicon.ico src/main.py
 
       - name: Verify binary (Linux/macOS)
-        if: matrix.os != 'windows-latest'
+        if: matrix.os_name != 'windows'
+        env:
+          EXPECTED_MACHINE: ${{ matrix.arch == 'arm64' && 'arm64|aarch64' || 'x86[-_]64' }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if [ ! -f "dist/tzst" ]; then
-            echo "Binary build failed!"
-            exit 1
-          fi
+          file dist/tzst | grep -E "$EXPECTED_MACHINE"
+          test "$(dist/tzst --no-banner --version)" = "tzst $VERSION"
 
       - name: Verify binary (Windows)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os_name == 'windows'
         shell: pwsh
+        env:
+          EXPECTED_MACHINE: ${{ matrix.arch == 'arm64' && '0xaa64' || '0x8664' }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if (-not (Test-Path "dist/tzst.exe")) {
-            Write-Host "Binary build failed!"
-            exit 1
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path 'dist/tzst.exe').Path)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = '0x{0:x4}' -f [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne $env:EXPECTED_MACHINE) {
+            throw "Unexpected PE machine type: $machine"
+          }
+          $version = & ./dist/tzst.exe --no-banner --version
+          if ($LASTEXITCODE -ne 0 -or $version -ne "tzst $env:VERSION") {
+            throw "Unexpected binary version: $version"
           }
 
-      - name: Build binary for ARM64 on macOS
-        if: matrix.os_name == 'darwin' && matrix.arch == 'arm64'
-        run: |
-          python -m PyInstaller --onefile --name tzst --console --target-arch arm64 --icon docs/_static/favicon.ico src/main.py
-
-      - name: Build binary for ARM64 on Windows
-        if: matrix.os == 'windows-latest' && matrix.arch == 'arm64'
-        run: |
-          python -m PyInstaller --onefile --name tzst --console --target-arch arm64 --icon docs/_static/favicon.ico src/main.py
-
-      - name: Setup cross-compilation for Linux ARM64
-        if: matrix.os == 'ubuntu-latest' && matrix.arch == 'arm64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
-
-      - name: Build binary for ARM64 on Linux
-        if: matrix.os == 'ubuntu-latest' && matrix.arch == 'arm64'
+      - name: Smoke-test archive creation and extraction
+        shell: bash
         env:
-          CC: aarch64-linux-gnu-gcc
+          BINARY_SUFFIX: ${{ matrix.os_name == 'windows' && '.exe' || '' }}
         run: |
-          python -m PyInstaller --onefile --name tzst --console --target-arch aarch64 --icon docs/_static/favicon.ico src/main.py
+          binary="$PWD/dist/tzst$BINARY_SUFFIX"
+          cd "$(mktemp -d)"
+          printf 'tzst release smoke test\n' > sample.txt
+          "$binary" --no-banner a sample.tzst sample.txt
+          "$binary" --no-banner x sample.tzst -o extracted
+          cmp sample.txt extracted/sample.txt
 
       - name: Prepare archive contents (Linux/macOS)
-        if: matrix.os != 'windows-latest'
+        if: matrix.os_name != 'windows'
         run: |
           mkdir -p archive
           cp dist/tzst archive/
@@ -232,7 +230,7 @@ jobs:
           cp LICENSE archive/
 
       - name: Prepare archive contents (Windows)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os_name == 'windows'
         run: |
           New-Item -ItemType Directory -Path archive -Force
           Copy-Item dist/tzst.exe archive/
@@ -240,13 +238,13 @@ jobs:
           Copy-Item LICENSE archive/
 
       - name: Create zip archive (Linux/macOS)
-        if: matrix.os != 'windows-latest'
+        if: matrix.os_name != 'windows'
         run: |
           cd archive
           zip -r ../tzst-${{ steps.version.outputs.version }}-${{ matrix.os_name }}-${{ matrix.arch }}.zip .
 
       - name: Create zip archive (Windows)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os_name == 'windows'
         shell: pwsh
         run: |
           cd archive
@@ -257,6 +255,7 @@ jobs:
         with:
           name: binary-${{ matrix.os_name }}-${{ matrix.arch }}
           path: tzst-${{ steps.version.outputs.version }}-${{ matrix.os_name }}-${{ matrix.arch }}.zip
+          if-no-files-found: error
 
   create-release:
     needs: [publish, build-binaries]

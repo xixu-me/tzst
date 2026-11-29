@@ -2,6 +2,8 @@
 
 import io
 import os
+import shutil
+import stat
 import tarfile
 import tempfile
 import time
@@ -12,6 +14,7 @@ from typing import BinaryIO
 
 import zstandard as zstd
 
+from ._destination import DestinationEntry, destination_directory, destination_entry
 from .exceptions import TzstArchiveError, TzstDecompressionError
 
 
@@ -85,46 +88,6 @@ def _get_unique_filename(file_path: Path) -> Path:
         if not new_path.exists():
             return new_path
         counter += 1
-
-
-def _ensure_within(base: Path, target: Path) -> None:
-    """Refuse writes that escape base via symlinks or path resolution (CWE-59).
-
-    The temp-then-move extraction path validates members only against the empty
-    temp directory. Pre-existing symlinks in the real destination are followed by
-    mkdir/open/rename, so every final target must be checked against base before
-    those operations.
-    """
-    base_r = os.path.realpath(base)
-    if os.path.islink(target):
-        raise TzstArchiveError(f"Refusing to write outside destination: {target}")
-    try:
-        parent_r = os.path.realpath(target.parent)
-        if os.path.commonpath([parent_r, base_r]) != base_r:
-            raise TzstArchiveError(f"Refusing to write outside destination: {target}")
-    except ValueError as e:
-        # Different drives (Windows) have no common path.
-        raise TzstArchiveError(
-            f"Refusing to write outside destination: {target}"
-        ) from e
-
-
-def _move_file_cross_platform(src: Path, dst: Path) -> None:
-    """Move a file from src to dst, handling cross-drive moves on Windows."""
-    try:
-        # Try the fast rename operation first
-        src.rename(dst)
-    except OSError as e:
-        # On Windows, rename fails across drives with error 17
-        # Fall back to copy + delete for cross-drive moves
-        import shutil
-
-        try:
-            shutil.copy2(src, dst)
-            src.unlink()
-        except Exception:
-            # If copy also fails, re-raise the original rename error
-            raise e from None
 
 
 def _handle_file_conflict(
@@ -773,6 +736,46 @@ def _create_archive_impl(
             pass
 
 
+def _install_staged_entry(
+    source: Path,
+    relative: Path,
+    extract_dir: Path,
+    extract_fd: int | None,
+    state: ConflictResolutionState,
+    interactive_callback: Callable[[Path], ConflictResolution] | None,
+    *,
+    preserve_existing_mode: bool = False,
+) -> None:
+    with destination_entry(extract_dir, extract_fd, relative) as target:
+        resolution = state.current_resolution or ConflictResolution.REPLACE
+        existing = target.stat()
+        if existing is not None:
+            resolution, final_path = _handle_file_conflict(
+                target.path, resolution, interactive_callback
+            )
+            state.update_resolution(resolution)
+            if final_path is None:
+                return
+            target = DestinationEntry(final_path, target.parent_fd)
+
+        replace = resolution in (
+            ConflictResolution.REPLACE,
+            ConflictResolution.REPLACE_ALL,
+        )
+        if (
+            preserve_existing_mode
+            and replace
+            and existing is not None
+            and stat.S_ISREG(existing.st_mode)
+        ):
+            source.chmod(stat.S_IMODE(existing.st_mode))
+
+        if source.is_dir() and not source.is_symlink():
+            target.mkdir()
+        else:
+            target.install(source, replace=replace)
+
+
 def extract_archive(
     archive_path: str | Path,
     extract_path: str | Path = ".",
@@ -818,161 +821,76 @@ def extract_archive(
 
         state = ConflictResolutionState(conflict_resolution)
 
-        if flatten:
-            # Extract files without directory structure
-            extract_dir = Path(extract_path)
-            extract_dir.mkdir(parents=True, exist_ok=True)
+        if not state.should_continue():
+            return
 
-            if members:
-                member_list = [m for m in archive.getmembers() if m.name in members]
-            else:
-                member_list = archive.getmembers()
-
-            for member in member_list:
-                if not state.should_continue():
-                    break
-
-                if member.isfile():
-                    # Extract to flat directory
-                    filename = Path(member.name).name
-                    target_path = extract_dir / filename
-                    _ensure_within(extract_dir, target_path)
-
-                    # Handle conflicts
-                    if target_path.exists():
-                        current_resolution = (
-                            state.global_resolution or conflict_resolution
-                        )
-                        actual_resolution, final_path = _handle_file_conflict(
-                            target_path, current_resolution, interactive_callback
-                        )
-                        state.update_resolution(actual_resolution)
-
-                        if actual_resolution in (
-                            ConflictResolution.SKIP,
-                            ConflictResolution.SKIP_ALL,
+        with destination_directory(Path(extract_path)) as (extract_dir, extract_fd):
+            if flatten:
+                with tempfile.TemporaryDirectory() as work_dir:
+                    source = Path(work_dir) / "file"
+                    for member in archive.getmembers():
+                        if not state.should_continue():
+                            break
+                        if not member.isfile() or (
+                            members and member.name not in members
                         ):
                             continue
-                        elif actual_resolution == ConflictResolution.EXIT:
-                            break
-                        target_path = final_path
-                        if target_path is not None:
-                            _ensure_within(extract_dir, target_path)
 
-                    fileobj = archive.extractfile(member)
-                    if fileobj:
-                        with open(target_path, "wb") as f:
-                            f.write(fileobj.read())
-        else:
-            # Extract with full directory structure
-            if members:
+                        fileobj = archive.extractfile(member)
+                        if fileobj is None:
+                            continue
+                        with fileobj, source.open("wb") as writer:
+                            shutil.copyfileobj(fileobj, writer)
+
+                        _install_staged_entry(
+                            source,
+                            Path(Path(member.name).name),
+                            extract_dir,
+                            extract_fd,
+                            state,
+                            interactive_callback,
+                            preserve_existing_mode=True,
+                        )
+                        # The original may remain after a no-replace installation.
+                        source.unlink(missing_ok=True)
+            elif members:
                 for member in members:
                     if not state.should_continue():
                         break
-
-                    target_path = Path(extract_path) / member
-
-                    # Handle conflicts
-                    if target_path.exists():
-                        current_resolution = (
-                            state.global_resolution or conflict_resolution
-                        )
-                        actual_resolution, final_path = _handle_file_conflict(
-                            target_path, current_resolution, interactive_callback
-                        )
-                        state.update_resolution(actual_resolution)
-
-                        if actual_resolution in (
-                            ConflictResolution.SKIP,
-                            ConflictResolution.SKIP_ALL,
-                        ):
-                            continue
-                        elif actual_resolution == ConflictResolution.EXIT:
-                            break  # For AUTO_RENAME, we need to adjust the member path
-                        if actual_resolution in (
-                            ConflictResolution.AUTO_RENAME,
-                            ConflictResolution.AUTO_RENAME_ALL,
-                        ):
-                            # Create parent directories for renamed file
-                            if final_path:
-                                final_path.parent.mkdir(parents=True, exist_ok=True)
-                            # Extract to temporary location, then move
-                            temp_extract_path = Path(tempfile.mkdtemp())
-                            try:
-                                archive.extract(
-                                    member, temp_extract_path, filter=filter
-                                )
-                                temp_file = temp_extract_path / member
-                                if final_path:
-                                    _ensure_within(Path(extract_path), final_path)
-                                    _move_file_cross_platform(temp_file, final_path)
-                            finally:
-                                # Clean up temp directory
-                                import shutil
-
-                                shutil.rmtree(temp_extract_path, ignore_errors=True)
-                        else:
-                            archive.extract(member, extract_path, filter=filter)
-                    else:
-                        archive.extract(member, extract_path, filter=filter)
+                    with tempfile.TemporaryDirectory() as work_dir:
+                        stage = Path(work_dir)
+                        archive.extract(member, stage, filter=filter)
+                        for source in stage.rglob("*"):
+                            if (
+                                not source.is_symlink()
+                                and source.is_dir()
+                                and any(source.iterdir())
+                            ):
+                                continue
+                            _install_staged_entry(
+                                source,
+                                source.relative_to(stage),
+                                extract_dir,
+                                extract_fd,
+                                state,
+                                interactive_callback,
+                            )
             else:
-                # For extractall, we need a different approach
-                # We'll extract to a temp location and handle conflicts file by file
-                temp_extract_path = Path(tempfile.mkdtemp())
-                try:
-                    archive.extractall(temp_extract_path, filter=filter)
-
-                    # Move files with conflict resolution
-                    for temp_file in temp_extract_path.rglob("*"):
+                with tempfile.TemporaryDirectory() as work_dir:
+                    stage = Path(work_dir)
+                    archive.extractall(stage, filter=filter)
+                    for source in stage.rglob("*"):
                         if not state.should_continue():
                             break
-
-                        if temp_file.is_file():
-                            rel_path = temp_file.relative_to(temp_extract_path)
-                            target_path = Path(extract_path) / rel_path
-                            _ensure_within(Path(extract_path), target_path)
-
-                            # Create parent directories
-                            target_path.parent.mkdir(
-                                parents=True, exist_ok=True
-                            )  # Handle conflicts
-                            if target_path.exists():
-                                current_resolution = (
-                                    state.global_resolution or conflict_resolution
-                                )
-                                actual_resolution, final_path = _handle_file_conflict(
-                                    target_path,
-                                    current_resolution,
-                                    interactive_callback,
-                                )
-                                state.update_resolution(actual_resolution)
-
-                                if actual_resolution in (
-                                    ConflictResolution.SKIP,
-                                    ConflictResolution.SKIP_ALL,
-                                ):
-                                    continue
-                                elif actual_resolution == ConflictResolution.EXIT:
-                                    break
-                                target_path = final_path
-                                if target_path is not None:
-                                    _ensure_within(Path(extract_path), target_path)
-
-                                # Handle file replacement on Windows
-                                if target_path and target_path.exists():
-                                    if actual_resolution in (
-                                        ConflictResolution.REPLACE,
-                                        ConflictResolution.REPLACE_ALL,
-                                    ):
-                                        target_path.unlink()  # Remove existing file
-
-                            if target_path:
-                                _move_file_cross_platform(temp_file, target_path)
-                finally:
-                    # Clean up temp directory
-                    import shutil
-
-                    shutil.rmtree(temp_extract_path, ignore_errors=True)
+                        if source.is_file():
+                            _install_staged_entry(
+                                source,
+                                source.relative_to(stage),
+                                extract_dir,
+                                extract_fd,
+                                state,
+                                interactive_callback,
+                            )
 
 
 def list_archive(

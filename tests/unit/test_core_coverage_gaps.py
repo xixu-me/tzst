@@ -1,5 +1,6 @@
 """Targeted tests for remaining uncovered core branches."""
 
+import errno
 import os
 import tarfile
 from pathlib import Path
@@ -9,12 +10,12 @@ from unittest.mock import Mock
 import pytest
 
 import tzst.core as core_module
+from tzst._destination import DestinationEntry
 from tzst.core import (
     ConflictResolution,
     ConflictResolutionState,
     TzstArchive,
     _get_unique_filename,
-    _move_file_cross_platform,
     create_archive,
     extract_archive,
 )
@@ -49,41 +50,74 @@ class TestCoreCoverageGaps:
         missing_path = temp_dir / "missing.txt"
         assert _get_unique_filename(missing_path) == missing_path
 
-    def test_move_file_cross_platform_falls_back_to_copy_and_delete(
+    def test_install_copies_staged_content_across_filesystems(
         self, temp_dir, monkeypatch
     ):
-        src = temp_dir / "source.txt"
-        dst = temp_dir / "target.txt"
-        src.write_text("cross-drive content")
+        source = temp_dir / "source.txt"
+        target = temp_dir / "target.txt"
+        source.write_text("new content")
+        target.write_text("old content")
+        entry = DestinationEntry(target, None)
+        replace = os.replace
 
-        def fail_rename(self, target):
-            raise OSError("cross-device link")
+        def replace_on_same_filesystem(src, dst, **kwargs):
+            if src == source:
+                raise OSError(errno.EXDEV, "cross-device link")
+            return replace(src, dst, **kwargs)
 
-        monkeypatch.setattr(Path, "rename", fail_rename)
+        monkeypatch.setattr(os, "replace", replace_on_same_filesystem)
+        entry.install(source, replace=True)
 
-        _move_file_cross_platform(src, dst)
+        assert target.read_text() == "new content"
+        assert source.read_text() == "new content"
+        assert list(temp_dir.glob(".tzst-*.tmp")) == []
 
-        assert dst.read_text() == "cross-drive content"
-        assert not src.exists()
-
-    def test_move_file_cross_platform_reraises_original_rename_error(
+    def test_install_does_not_copy_after_an_unrelated_rename_error(
         self, temp_dir, monkeypatch
     ):
-        src = temp_dir / "source.txt"
-        dst = temp_dir / "target.txt"
-        src.write_text("cross-drive content")
+        source = temp_dir / "source.txt"
+        target = temp_dir / "target.txt"
+        source.write_text("new content")
+        target.write_text("old content")
+        entry = DestinationEntry(target, None)
+        monkeypatch.setattr(
+            os, "replace", Mock(side_effect=OSError(errno.EACCES, "rename denied"))
+        )
 
-        def fail_rename(self, target):
-            raise OSError("rename failed")
+        with pytest.raises(OSError, match="rename denied"):
+            entry.install(source, replace=True)
 
-        def fail_copy(*args, **kwargs):
-            raise RuntimeError("copy failed")
+        assert target.read_text() == "old content"
+        assert not list(temp_dir.glob(".tzst-*.tmp"))
 
-        monkeypatch.setattr(Path, "rename", fail_rename)
-        monkeypatch.setattr("shutil.copy2", fail_copy)
+    def test_install_preserves_existing_file_without_replace(self, temp_dir):
+        source = temp_dir / "source.txt"
+        target = temp_dir / "target.txt"
+        source.write_text("new content")
+        target.write_text("old content")
+        entry = DestinationEntry(target, None)
 
-        with pytest.raises(OSError, match="rename failed"):
-            _move_file_cross_platform(src, dst)
+        with pytest.raises(FileExistsError):
+            entry.install(source, replace=False)
+
+        assert target.read_text() == "old content"
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    def test_flatten_replacement_preserves_existing_permissions(self, temp_dir):
+        source = temp_dir / "source.txt"
+        source.write_text("new content")
+        archive_path = temp_dir / "archive.tzst"
+        create_archive(archive_path, [source])
+        dest = temp_dir / "dest"
+        dest.mkdir()
+        target = dest / "source.txt"
+        target.write_text("old content")
+        target.chmod(0o600)
+
+        extract_archive(archive_path, dest, flatten=True)
+
+        assert target.read_text() == "new content"
+        assert target.stat().st_mode & 0o777 == 0o600
 
     def test_exit_suppresses_close_errors(self, monkeypatch):
         archive = TzstArchive("dummy.tzst", "w")

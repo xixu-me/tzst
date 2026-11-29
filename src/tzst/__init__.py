@@ -4,7 +4,7 @@ Leveraging cutting-edge Zstandard compression to deliver superior performance,
 security, and reliability.
 """
 
-__version__ = "1.3.4"
+__version__ = "1.3.5"
 
 from .core import (
     TzstArchive,
